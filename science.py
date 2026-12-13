@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import time
 import json
 import hashlib
@@ -10,8 +11,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from dotenv import load_dotenv
 from dateutil.parser import parse as parse_date
-from google import genai
-from google.genai import types
+from openai import OpenAI, OpenAIError
 
 """
 Science RSS -> Abstract fetch (Crossref/PubMed) -> Gemini要約(日本語) -> Discord Webhook 投稿
@@ -25,8 +25,6 @@ Science RSS -> Abstract fetch (Crossref/PubMed) -> Gemini要約(日本語) -> Di
 # =====================
 load_dotenv()
 
-region = os.getenv("REGION", "global")
-project_id = os.getenv("PROJECT_ID", "default_project_id")
 rss_url = os.getenv("RSS_URL", "default_rss_url")
 webhook_urls = [u.strip() for u in os.getenv("WEBHOOK_URLS", "default_webhook_urls").split(",") if u.strip()]
 hash_file_path = os.getenv("HASH_FILE_PATH", "latest_entry_hash.txt")
@@ -38,36 +36,65 @@ HEADERS = {
     )
 }
 
-MODEL_ID = os.getenv("MODEL_ID", "gemini-2.5-flash-lite-preview-06-17")
-try:
-    BUDGET = float(os.getenv("BUDGET", "0"))
-except ValueError:
-    BUDGET = 0.0
-
 # =====================
-# Gemini 設定
+# LLM 設定（OpenAI 互換。例: 研究室の LiteLLM 経由で GPT / Claude / Gemini を切り替え）
 # =====================
 
-generate_content_config = types.GenerateContentConfig(
-    temperature=1,
-    top_p=0.95,
-    max_output_tokens=8192,
-    system_instruction=
-    """
+LLM_BASE_URL = (os.getenv("LLM_BASE_URL") or "").strip()
+LLM_API_KEY = (os.getenv("LLM_API_KEY") or "").strip()
+LLM_MODEL = (os.getenv("LLM_MODEL") or "").strip()
+LLM_TIMEOUT_SECONDS = 120
+LLM_MAX_RETRIES = 2
+
+# 設定が欠けていれば、何もせずに終了する（値そのものは表示しない）
+_missing_settings = [
+    name
+    for name, value in (("LLM_BASE_URL", LLM_BASE_URL), ("LLM_API_KEY", LLM_API_KEY), ("LLM_MODEL", LLM_MODEL))
+    if not value
+]
+if _missing_settings:
+    print(f"Error: required settings are missing or empty: {', '.join(_missing_settings)}")
+    sys.exit(1)
+if not LLM_BASE_URL.startswith(("http://", "https://")):
+    print("Error: LLM_BASE_URL must start with http:// or https://")
+    sys.exit(1)
+
+SYSTEM_INSTRUCTION = """
 あなたは高度な英語-日本語翻訳者です。提供された英語の論文要旨を学術的な聴衆に向けて日本語に要約してください。要約は100文字以内に抑え、論文の核心を簡潔に表現してください。文字数の制限は論文の内容の複雑さによって柔軟に調整可能です。要約が不可能な場合、または「Abstract not found.」と入力された場合は、「要約なし」と返してください。論文要旨が短い場合、直接的な日本語訳を提供してください。プロセスの結果として、要約または翻訳されたテキストのみを返すようにしてください。「要旨:」という見出しを付けることは禁止します。
-""",
-    thinking_config=types.ThinkingConfig(thinking_budget=BUDGET),
-    response_mime_type="text/plain",
+"""
+
+llm_client = OpenAI(
+    base_url=LLM_BASE_URL,
+    api_key=LLM_API_KEY,
+    timeout=LLM_TIMEOUT_SECONDS,
+    max_retries=LLM_MAX_RETRIES,
 )
 
-gemini_client = genai.Client(vertexai=True, project=project_id, location=region)
+# 出版社から要旨が得られなかった記事（LLM の失敗ではない）は、LLM を呼ばずにこれを投稿する
+NO_ABSTRACT = "要約なし"
+NO_ABSTRACT_INPUTS = {"", "Abstract not found.", "Abstract found but empty after cleaning."}
+
+
+class GenerationError(Exception):
+    """LLM の呼び出しは終わったが、使える文章が返らなかった。"""
 
 
 def generate_text(prompt: str) -> str:
-    response = gemini_client.models.generate_content(
-        model=MODEL_ID, contents=prompt, config=generate_content_config
+    """空でない応答だけを返す。失敗したら OpenAIError / GenerationError を送出する。"""
+    response = llm_client.chat.completions.create(
+        model=LLM_MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {"role": "user", "content": prompt},
+        ],
     )
-    return response.text
+    if not response.choices:
+        raise GenerationError("the response has no choices")
+    choice = response.choices[0]
+    text = choice.message.content
+    if not isinstance(text, str) or not text.strip():
+        raise GenerationError(f"the response is empty (finish_reason={choice.finish_reason})")
+    return text
 
 
 # =====================
@@ -316,6 +343,9 @@ def build_discord_markdown(info: dict, abstract_ja: str) -> str:
 
 def generate_and_send_messages(extracted_info, webhook_urls):
     count = 1
+    # 第 1 段階: 先に全記事の要約を作る。LLM が失敗したら例外がここから上に伝わり、
+    # 何も投稿されず、ハッシュも保存されない。障害の回復後に再実行すれば重複なく回収できる。
+    messages_to_post = []
     for info in extracted_info:
         print(count)
         count += 1
@@ -324,13 +354,20 @@ def generate_and_send_messages(extracted_info, webhook_urls):
         abstract_en = str(info.get("summary", "Abstract not found."))
         abstract_en = sanitize_text(abstract_en)
 
-        # Gemini で和訳・要約
-        abstract_ja = sanitize_text(generate_text(abstract_en))
+        if abstract_en.strip() in NO_ABSTRACT_INPUTS:
+            # 出版社から要旨が得られなかった: LLM を呼ばずに「要約なし」
+            abstract_ja = NO_ABSTRACT
+        else:
+            # LLM で和訳・要約
+            abstract_ja = sanitize_text(generate_text(abstract_en))
         print(abstract_ja)  # debug
 
         discord_message = build_discord_markdown(info, abstract_ja)
         print(discord_message)  # debug
+        messages_to_post.append(discord_message)
 
+    # 第 2 段階: Discord に投稿する
+    for discord_message in messages_to_post:
         payload = {"content": discord_message}
         max_retries = 5
         retry_delay = 1
@@ -412,7 +449,11 @@ def main():
 
     if extracted_info:
         print("Sending messages to Discord...")
-        generate_and_send_messages(extracted_info, webhook_urls)
+        try:
+            generate_and_send_messages(extracted_info, webhook_urls)
+        except (OpenAIError, GenerationError) as e:
+            print(f"Error: LLM generation failed ({type(e).__name__}: {e}). Nothing was posted and the hash was not saved.")
+            sys.exit(1)
         # 成功後にハッシュを保存
         try:
             save_latest_entry_hash(get_latest_entry_hash(feedparser.parse(rss_url)), hash_file_path)

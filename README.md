@@ -1,6 +1,6 @@
 # Science Article Digest Bot
 
-This bot automatically fetches the latest articles from the *Science* journal RSS feed, retrieves their abstracts from Crossref, summarizes the abstracts in Japanese using the Gemini-2.0-Flash-Exp model, and posts these summaries to a specified Discord channel.
+This bot automatically fetches the latest articles from the *Science* journal RSS feed, retrieves their abstracts from Crossref, summarizes the abstracts in Japanese with an LLM reached through an OpenAI-compatible endpoint (for example a [LiteLLM](https://github.com/BerriAI/litellm) proxy serving GPT, Claude or Gemini models), and posts these summaries to a specified Discord channel.
 
 ## Setup
 
@@ -8,7 +8,7 @@ This bot automatically fetches the latest articles from the *Science* journal RS
 
 - Python 3.8 or newer
 - An active internet connection
-- Access to Google Vertex AI (for Gemini API)
+- An OpenAI-compatible chat completions endpoint and an API key for it (tested with `openai` 3.59.0)
 - A Discord server with a webhook URL
 
 ### Installation
@@ -32,18 +32,18 @@ pip install -r requirements.txt
 
 3. **Configure Environment Variables:**
 
-Copy the `.env.example` file to a new file named `.env`, and fill in the values:
+Copy the `env.example` file to a new file named `.env`, and fill in the values:
 
 ```plaintext
-MODEL_ID=gemini-2.0-flash-exp
-REGION=<your-google-cloud-region>
-PROJECT_ID=<your-google-cloud-project-id>
+LLM_BASE_URL=<openai-compatible-endpoint, e.g. http://127.0.0.1:4000/v1>
+LLM_API_KEY=<your-api-key>
+LLM_MODEL=<model-name, e.g. gpt-6.2-sol>
 RSS_URL=<science-journal-rss-feed-url>
 WEBHOOK_URLS=<your-discord-webhook-urls,comma-separated>
 HASH_FILE_PATH=./latest_entry_hash.txt
 ```
 
-Ensure you replace `<placeholder>` with your actual data.
+Ensure you replace `<placeholder>` with your actual data. `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` are required; the script stops at start-up if any of them is missing. To use another model (GPT, Claude, Gemini, ...), change only `LLM_MODEL`.
 
 ## Usage
 
@@ -67,13 +67,14 @@ This example runs the script every Friday at 9:00 AM.
 
 1. **Fetch Articles:** Uses RSS to get the latest articles from *Science*.
 2. **Retrieve Abstracts:** Looks up articles by DOI in Crossref to get abstracts.
-3. **Summarize with AI:** Uses Gemini API to generate concise Japanese summaries.
+3. **Summarize with AI:** Sends each abstract to the configured model to generate a concise Japanese summary. Articles with no abstract get `要約なし` without calling the model.
 4. **Post to Discord:** Formats the summaries and posts them to a Discord channel.
 
 ### Note
 
 - The script respects API rate limits by including pauses between requests. Adjust these as necessary based on your API usage policies.
 - If no new articles are found, the script will skip processing.
+- All summaries are generated before anything is posted. If the LLM call fails (endpoint down, timeout, error, or an empty reply), the script exits with status 1 without posting and without saving the hash, so it can simply be rerun.
 - If multiple Discord Webhook URLs are set, messages will be posted to all of them.
 
 ## Contributing

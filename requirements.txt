@@ -6,3 +6,4 @@ time
 biopython
 python-dotenv
 python-dateutil
+openai
