@@ -14,7 +14,7 @@ from dateutil.parser import parse as parse_date
 from openai import OpenAI, OpenAIError
 
 """
-Science RSS -> Abstract fetch (Crossref/PubMed) -> Gemini要約(日本語) -> Discord Webhook 投稿
+Science RSS -> Abstract fetch (Crossref/PubMed) -> LLM要約(日本語、OpenAI 互換 API) -> Discord Webhook 投稿
 - Quoted-Printable(QP)を自動デコード
 - 文字列の再パース(「Key: Value」)を廃止し、辞書から直接Markdownを生成
 - 再試行つきWebhook送信
@@ -95,6 +95,13 @@ def generate_text(prompt: str) -> str:
     if not isinstance(text, str) or not text.strip():
         raise GenerationError(f"the response is empty (finish_reason={choice.finish_reason})")
     return text
+
+
+def describe_llm_error(error):
+    """Short description of an LLM failure for the log, with the API key masked."""
+    status = getattr(error, "status_code", None)
+    message = " ".join(str(error).replace(LLM_API_KEY, "***").split())[:300]
+    return type(error).__name__ + (f" (HTTP {status})" if status else "") + f": {message}"
 
 
 # =====================
@@ -360,6 +367,9 @@ def generate_and_send_messages(extracted_info, webhook_urls):
         else:
             # LLM で和訳・要約
             abstract_ja = sanitize_text(generate_text(abstract_en))
+            if not abstract_ja:
+                # 整形（quoted-printable の復号など）で空になった応答も生成失敗とする
+                raise GenerationError("the response is empty after sanitize_text()")
         print(abstract_ja)  # debug
 
         discord_message = build_discord_markdown(info, abstract_ja)
@@ -452,7 +462,7 @@ def main():
         try:
             generate_and_send_messages(extracted_info, webhook_urls)
         except (OpenAIError, GenerationError) as e:
-            print(f"Error: LLM generation failed ({type(e).__name__}: {e}). Nothing was posted and the hash was not saved.")
+            print(f"Error: LLM generation failed ({describe_llm_error(e)}). Nothing was posted and the hash was not saved.")
             sys.exit(1)
         # 成功後にハッシュを保存
         try:

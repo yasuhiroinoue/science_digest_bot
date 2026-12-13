@@ -1,14 +1,16 @@
 # Science Article Digest Bot
 
-This bot automatically fetches the latest articles from the *Science* journal RSS feed, retrieves their abstracts from Crossref, summarizes the abstracts in Japanese with an LLM reached through an OpenAI-compatible endpoint (for example a [LiteLLM](https://github.com/BerriAI/litellm) proxy serving GPT, Claude or Gemini models), and posts these summaries to a specified Discord channel.
+This bot automatically fetches the latest articles from the *Science* journal RSS feed, retrieves their abstracts from Crossref (falling back to PubMed), summarizes the abstracts in Japanese with an LLM reached through an OpenAI-compatible endpoint (for example a [LiteLLM](https://github.com/BerriAI/litellm) proxy serving GPT, Claude or Gemini models), and posts these summaries to a specified Discord channel.
 
 ## Setup
 
 ### Prerequisites
 
-- Python 3.8 or newer
+- Python 3.10 or newer
 - An active internet connection
-- An OpenAI-compatible chat completions endpoint and an API key for it (tested with `openai` 3.59.0)
+- An OpenAI-compatible chat completions endpoint and an API key for it
+
+Tested on Python 3.12.3 with `openai` 3.59.0, `feedparser` 6.0.11, `requests` 2.32.3, `python-dotenv` 1.2.2 and `python-dateutil` 2.9.0.post0.
 - A Discord server with a webhook URL
 
 ### Installation
@@ -66,7 +68,7 @@ This example runs the script every Friday at 9:00 AM.
 ## How It Works
 
 1. **Fetch Articles:** Uses RSS to get the latest articles from *Science*.
-2. **Retrieve Abstracts:** Looks up articles by DOI in Crossref to get abstracts.
+2. **Retrieve Abstracts:** Looks up articles by DOI in Crossref to get abstracts, and falls back to PubMed when Crossref has none.
 3. **Summarize with AI:** Sends each abstract to the configured model to generate a concise Japanese summary. Articles with no abstract get `要約なし` without calling the model.
 4. **Post to Discord:** Formats the summaries and posts them to a Discord channel.
 
