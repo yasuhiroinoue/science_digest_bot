@@ -104,6 +104,91 @@ def describe_llm_error(error):
     return type(error).__name__ + (f" (HTTP {status})" if status else "") + f": {message}"
 
 
+# ---- Discord posting (issue #2) ----
+DISCORD_TIMEOUT_SECONDS = 15
+DISCORD_MAX_ATTEMPTS = 5
+DISCORD_MAX_RETRY_AFTER_SECONDS = 60
+
+
+class PostError(Exception):
+    """A Discord post failed: a permanent error (4xx other than 429), or retries ran out."""
+
+
+def _retry_after_seconds(response):
+    value = response.headers.get("Retry-After")
+    if value is None:
+        try:
+            value = response.json().get("retry_after")
+        except (ValueError, AttributeError):
+            value = None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        seconds = 1.0
+    return min(max(seconds, 0.0), DISCORD_MAX_RETRY_AFTER_SECONDS)
+
+
+def post_to_discord(url, payload):
+    """Post one message. Returns on 200/204. Retries 429 (after Retry-After), 5xx and
+    network errors; any other status fails at once. Raises PostError on failure.
+    The webhook URL is never printed (it contains the webhook token)."""
+    for attempt in range(1, DISCORD_MAX_ATTEMPTS + 1):
+        try:
+            response = requests.post(url, json=payload, timeout=DISCORD_TIMEOUT_SECONDS)
+        except requests.RequestException as e:
+            problem, wait = type(e).__name__, 2 ** (attempt - 1)
+        else:
+            if response.status_code in (200, 204):
+                return
+            if response.status_code == 429:
+                problem, wait = "HTTP 429", _retry_after_seconds(response)
+            elif response.status_code >= 500:
+                problem, wait = f"HTTP {response.status_code}", 2 ** (attempt - 1)
+            else:
+                raise PostError(f"HTTP {response.status_code} {response.reason}")
+        if attempt == DISCORD_MAX_ATTEMPTS:
+            raise PostError(f"{problem}, gave up after {DISCORD_MAX_ATTEMPTS} attempts")
+        print(f"Discord post failed ({problem}); retrying in {wait:g} s ({attempt}/{DISCORD_MAX_ATTEMPTS})")
+        time.sleep(wait)
+
+
+# Record of (webhook, article) pairs already posted in an unfinished run, so a rerun after a
+# failed post continues where it stopped instead of posting the same articles again.
+# It lives next to the state file and is deleted once the state file has been saved.
+def posted_record_path(state_path):
+    return state_path + ".posted.json"
+
+
+def webhook_id(url):
+    """Short, non-secret identifier of a webhook (the URL itself contains its token)."""
+    return hashlib.sha256(url.strip().encode()).hexdigest()[:12]
+
+
+def load_posted(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return set(json.load(f).get("posted", []))
+    except FileNotFoundError:
+        return set()
+    except (ValueError, AttributeError):
+        print(f"Warning: could not read {os.path.basename(path)}; treating it as empty")
+        return set()
+
+
+def save_posted(path, posted):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"posted": sorted(posted)}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def remove_posted_record(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 # =====================
 # RSS ハッシュ管理
 # =====================
@@ -350,12 +435,22 @@ def build_discord_markdown(info: dict, abstract_ja: str) -> str:
 
 def generate_and_send_messages(extracted_info, webhook_urls):
     count = 1
+    posted_path = posted_record_path(hash_file_path)
+    posted = load_posted(posted_path)
+    hooks = [(url, webhook_id(url)) for url in webhook_urls]
+
     # 第 1 段階: 先に全記事の要約を作る。LLM が失敗したら例外がここから上に伝わり、
     # 何も投稿されず、ハッシュも保存されない。障害の回復後に再実行すれば重複なく回収できる。
+    # 前回の途中で終わった実行で、すべての送信先に投稿済みの記事はとばす。
     messages_to_post = []
     for info in extracted_info:
         print(count)
         count += 1
+
+        article_key = info.get("URL") or info.get("Title", "")
+        if all(f"{hid}|{article_key}" in posted for _, hid in hooks):
+            print(f"Already posted, skipping: {info.get('Title')}")
+            continue
 
         # 英文アブストラクト(または"Abstract not found.")
         abstract_en = str(info.get("summary", "Abstract not found."))
@@ -374,30 +469,19 @@ def generate_and_send_messages(extracted_info, webhook_urls):
 
         discord_message = build_discord_markdown(info, abstract_ja)
         print(discord_message)  # debug
-        messages_to_post.append(discord_message)
+        messages_to_post.append((article_key, discord_message))
 
-    # 第 2 段階: Discord に投稿する
-    for discord_message in messages_to_post:
+    # 第 2 段階: Discord に投稿する。失敗した投稿（PostError）の時点で止める。
+    # 成功した投稿は先に記録するので、再実行では残りだけを投稿する。
+    for article_key, discord_message in messages_to_post:
         payload = {"content": discord_message}
-        max_retries = 5
-        retry_delay = 1
-
-        for url in webhook_urls:
-            for attempt in range(max_retries):
-                try:
-                    response = requests.post(url, json=payload, timeout=15)
-                except Exception as post_err:
-                    print(f"Post error: {post_err}")
-                    response = None
-                if response and response.status_code in (200, 204):
-                    break
-                else:
-                    status = response.status_code if response else "NO_RESP"
-                    reason = response.reason if response else "Exception"
-                    print(f"Error: {status} - {reason}. Retrying...")
-                    time.sleep(retry_delay)
-            else:
-                print(f"Failed to post after {max_retries} attempts.")
+        for url, hid in hooks:
+            key = f"{hid}|{article_key}"
+            if key in posted:
+                continue
+            post_to_discord(url, payload)
+            posted.add(key)
+            save_posted(posted_path, posted)
 
         time.sleep(1)  # rate-limit
 
@@ -462,13 +546,19 @@ def main():
         try:
             generate_and_send_messages(extracted_info, webhook_urls)
         except (OpenAIError, GenerationError) as e:
-            print(f"Error: LLM generation failed ({describe_llm_error(e)}). Nothing was posted and the hash was not saved.")
+            print(f"Error: LLM generation failed ({describe_llm_error(e)}). Nothing was posted in this run and the hash was not saved.")
             sys.exit(1)
-        # 成功後にハッシュを保存
+        except PostError as e:
+            print(f"Error: Discord post failed ({e}). The hash was not saved; rerun to post the remaining articles.")
+            sys.exit(1)
+        # 成功後にハッシュを保存。保存できなければ失敗として終える
+        # （投稿済み記録は残るので、再実行しても重複投稿はしない）
         try:
             save_latest_entry_hash(get_latest_entry_hash(feedparser.parse(rss_url)), hash_file_path)
         except Exception as e:
-            print(f"Warning: failed to save latest hash: {e}")
+            print(f"Error: failed to save latest hash ({type(e).__name__}: {e}); rerun to finish.")
+            sys.exit(1)
+        remove_posted_record(posted_record_path(hash_file_path))
 
 
 if __name__ == "__main__":

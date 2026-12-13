@@ -2,3 +2,5 @@
 .env.*
 latest_entry_hash.txt
 __pycache__/
+*.posted.json
+*.posted.json.tmp

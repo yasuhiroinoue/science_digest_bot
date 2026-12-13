@@ -77,6 +77,7 @@ This example runs the script every Friday at 9:00 AM.
 - The script respects API rate limits by including pauses between requests. Adjust these as necessary based on your API usage policies.
 - If no new articles are found, the script will skip processing.
 - All summaries are generated before anything is posted. If the LLM call fails (endpoint down, timeout, error, or an empty reply), the script exits with status 1 without posting and without saving the hash, so it can simply be rerun.
+- Discord posting: a 429 is retried after the delay Discord asks for, and 5xx or network errors are retried up to 5 times with growing pauses. Any other error (e.g. 400, or 404 for a deleted webhook) stops at once. If a post still fails, the script stops there, exits with status 1 and does not save the hash. Each successful post is recorded in `<state file>.posted.json` (webhooks are stored as a short hash, never the URL), so rerunning the script posts only what is left, without duplicates. The record is deleted once the hash is saved.
 - If multiple Discord Webhook URLs are set, messages will be posted to all of them.
 
 ## Contributing
