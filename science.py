@@ -130,11 +130,13 @@ def _retry_after_seconds(response):
 
 def post_to_discord(url, payload):
     """Post one message. Returns on 200/204. Retries 429 (after Retry-After), 5xx and
-    network errors; any other status fails at once. Raises PostError on failure.
+    network errors, up to DISCORD_MAX_ATTEMPTS attempts in total; any other status
+    (including 3xx) fails at once. Raises PostError on failure.
     The webhook URL is never printed (it contains the webhook token)."""
     for attempt in range(1, DISCORD_MAX_ATTEMPTS + 1):
         try:
-            response = requests.post(url, json=payload, timeout=DISCORD_TIMEOUT_SECONDS)
+            # No redirects: a 200 from some other page must not count as a post.
+            response = requests.post(url, json=payload, timeout=DISCORD_TIMEOUT_SECONDS, allow_redirects=False)
         except requests.RequestException as e:
             problem, wait = type(e).__name__, 2 ** (attempt - 1)
         else:
@@ -145,7 +147,7 @@ def post_to_discord(url, payload):
             elif response.status_code >= 500:
                 problem, wait = f"HTTP {response.status_code}", 2 ** (attempt - 1)
             else:
-                raise PostError(f"HTTP {response.status_code} {response.reason}")
+                raise PostError(f"HTTP {response.status_code}")  # status only: the reason text comes from the server
         if attempt == DISCORD_MAX_ATTEMPTS:
             raise PostError(f"{problem}, gave up after {DISCORD_MAX_ATTEMPTS} attempts")
         print(f"Discord post failed ({problem}); retrying in {wait:g} s ({attempt}/{DISCORD_MAX_ATTEMPTS})")
@@ -165,14 +167,25 @@ def webhook_id(url):
 
 
 def load_posted(path):
+    """Pairs already posted. A missing file means none; an unreadable one stops the run
+    (keeping the file), since treating it as empty would post everything again."""
     try:
         with open(path, encoding="utf-8") as f:
-            return set(json.load(f).get("posted", []))
+            data = json.load(f)
     except FileNotFoundError:
         return set()
-    except (ValueError, AttributeError):
-        print(f"Warning: could not read {os.path.basename(path)}; treating it as empty")
-        return set()
+    except ValueError:
+        data = None
+    posted = data.get("posted") if isinstance(data, dict) else None
+    if not isinstance(posted, list) or not all(isinstance(x, str) for x in posted):
+        raise PostError(f"cannot read the posted record {os.path.basename(path)}; check it, or delete it to post everything again")
+    return set(posted)
+
+
+def article_key(link, title):
+    """Identify an article in the posted record: its link, or its title if it has no real link."""
+    link = (link or "").strip()
+    return link if link.startswith(("http://", "https://")) else "title:" + (title or "")
 
 
 def save_posted(path, posted):
@@ -437,7 +450,9 @@ def generate_and_send_messages(extracted_info, webhook_urls):
     count = 1
     posted_path = posted_record_path(hash_file_path)
     posted = load_posted(posted_path)
-    hooks = [(url, webhook_id(url)) for url in webhook_urls]
+    hooks = [(url.strip(), webhook_id(url)) for url in webhook_urls if url.strip()]
+    if not hooks:
+        raise PostError("no webhook URL is configured (WEBHOOK_URLS)")
 
     # 第 1 段階: 先に全記事の要約を作る。LLM が失敗したら例外がここから上に伝わり、
     # 何も投稿されず、ハッシュも保存されない。障害の回復後に再実行すれば重複なく回収できる。
@@ -447,8 +462,8 @@ def generate_and_send_messages(extracted_info, webhook_urls):
         print(count)
         count += 1
 
-        article_key = info.get("URL") or info.get("Title", "")
-        if all(f"{hid}|{article_key}" in posted for _, hid in hooks):
+        key_of_article = article_key(info.get("URL"), info.get("Title", ""))
+        if all(f"{hid}|{key_of_article}" in posted for _, hid in hooks):
             print(f"Already posted, skipping: {info.get('Title')}")
             continue
 
@@ -469,14 +484,14 @@ def generate_and_send_messages(extracted_info, webhook_urls):
 
         discord_message = build_discord_markdown(info, abstract_ja)
         print(discord_message)  # debug
-        messages_to_post.append((article_key, discord_message))
+        messages_to_post.append((key_of_article, discord_message))
 
     # 第 2 段階: Discord に投稿する。失敗した投稿（PostError）の時点で止める。
     # 成功した投稿は先に記録するので、再実行では残りだけを投稿する。
-    for article_key, discord_message in messages_to_post:
+    for key_of_article, discord_message in messages_to_post:
         payload = {"content": discord_message}
         for url, hid in hooks:
-            key = f"{hid}|{article_key}"
+            key = f"{hid}|{key_of_article}"
             if key in posted:
                 continue
             post_to_discord(url, payload)
@@ -549,7 +564,7 @@ def main():
             print(f"Error: LLM generation failed ({describe_llm_error(e)}). Nothing was posted in this run and the hash was not saved.")
             sys.exit(1)
         except PostError as e:
-            print(f"Error: Discord post failed ({e}). The hash was not saved; rerun to post the remaining articles.")
+            print(f"Error: Discord posting stopped ({e}). The hash was not saved; rerun to post the remaining articles.")
             sys.exit(1)
         # 成功後にハッシュを保存。保存できなければ失敗として終える
         # （投稿済み記録は残るので、再実行しても重複投稿はしない）
